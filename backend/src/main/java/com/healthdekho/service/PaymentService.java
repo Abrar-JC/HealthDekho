@@ -1,5 +1,6 @@
 package com.healthdekho.service;
 
+import com.healthdekho.dto.PaymentHistoryResponse;
 import com.healthdekho.dto.PaymentReceipt;
 import com.healthdekho.dto.PaymentRequest;
 import com.healthdekho.dto.PaymentResponse;
@@ -22,16 +23,17 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * FR-4 C: Premium payment processing.
+ * FR-4 C: Premium payment processing (simulated - no real payment gateway).
  *
  * Rules:
  *  1. Only unpaid installments of this policy can be paid (no duplicate payments).
  *  2. Installments must be paid oldest first.
  *  3. Several installments selected -> each is paid in full.
  *     One installment selected      -> a smaller (partial) amount is allowed.
- *  4. Amount can never be more than what is outstanding.
- *  5. Paid after the grace period -> 10% penalty of the full installment premium, charged once.
+ *  4. Amount can never be more than what is outstanding (no overpayment).
+ *  5. Paid after the grace period -> 10% penalty of the OUTSTANDING premium, charged once.
  *  6. Penalty is collected first, then the premium.
+ *  7. The same payment request (same idempotencyKey) is processed only once.
  */
 @Service
 public class PaymentService {
@@ -54,10 +56,18 @@ public class PaymentService {
      */
     @Transactional
     public PaymentResponse makePayment(PaymentRequest request) {
-        // Lock the policy row so two payments for the same policy cannot run at the same time
+        // Lock the policy row so two payments for the same policy cannot run at the same time.
+        // A second request waits here until the first one has finished (committed).
         CustomerPolicy policy = policyRepository.findForUpdate(request.policyNumber().trim())
                 .orElseThrow(() -> new ResourceNotFoundException("No policy found with identifier " + request.policyNumber()));
         policyService.checkAccess(policy);
+
+        // Rule 7: was this exact request already processed? Then return the first result, charge nothing.
+        String referencePrefix = transactionReferencePrefix(request.idempotencyKey());
+        List<PremiumPayment> previousPayments = paymentRepository.findByTransactionReferenceStartingWithOrderByPaymentIdAsc(referencePrefix);
+        if (!previousPayments.isEmpty()) {
+            return replayPreviousPayment(policy, previousPayments);
+        }
 
         LocalDate today = LocalDate.now();
         List<Long> selectedIds = request.installmentIds().stream().distinct().toList();
@@ -74,14 +84,61 @@ public class PaymentService {
 
         List<PaymentReceipt> receipts = new ArrayList<>();
         for (PremiumInstallment installment : toPay) {
-            receipts.add(payInstallment(installment, request.amount(), request.paymentMethod(), today));
+            String transactionReference = referencePrefix + installment.getInstallmentNumber();
+            receipts.add(payInstallment(installment, request.amount(), request.paymentMethod(), today, transactionReference));
         }
 
         String message = receipts.size() == 1
                 ? "Payment successful for installment #" + receipts.get(0).installmentNumber() + "."
                 : "Payment successful for " + receipts.size() + " installments.";
 
-        return new PaymentResponse(message, receipts, policyService.buildPolicyDetails(policy));
+        return new PaymentResponse(message, false, receipts, policyService.buildPolicyDetails(policy));
+    }
+
+    /** Payment history of one policy, newest first. Customers only see their own policies. */
+    @Transactional(readOnly = true)
+    public List<PaymentHistoryResponse> getPaymentHistory(String policyNumber) {
+        CustomerPolicy policy = policyRepository.findByPolicyNumberIgnoreCase(policyNumber.trim())
+                .orElseThrow(() -> new ResourceNotFoundException("No policy found with identifier " + policyNumber));
+        policyService.checkAccess(policy);
+
+        return paymentRepository.findByInstallmentPolicyPolicyIdOrderByPaymentDateDescPaymentIdDesc(policy.getPolicyId())
+                .stream()
+                .map(PaymentHistoryResponse::from)
+                .toList();
+    }
+
+    /**
+     * All transaction references of one payment request start with the same prefix:
+     *   TXN-<idempotency key without dashes>-<installment number>, e.g. TXN-3F9A...C21-12 (max 41 characters)
+     * Without a key (old clients), a random prefix is used, so there is no retry protection.
+     */
+    private String transactionReferencePrefix(String idempotencyKey) {
+        String key = (idempotencyKey != null) ? idempotencyKey : UUID.randomUUID().toString();
+        return "TXN-" + key.replace("-", "").toUpperCase() + "-";
+    }
+
+    /** The same request arrived again: show the receipts of the first time, nothing new is charged. */
+    private PaymentResponse replayPreviousPayment(CustomerPolicy policy, List<PremiumPayment> previousPayments) {
+        boolean samePolicy = previousPayments.stream()
+                .allMatch(payment -> payment.getInstallment().getPolicy().getPolicyId().equals(policy.getPolicyId()));
+        if (!samePolicy) {
+            throw new BusinessRuleException("This payment request was already used for another policy. Please try again.");
+        }
+
+        List<PaymentReceipt> receipts = previousPayments.stream()
+                .map(payment -> new PaymentReceipt(
+                        payment.getInstallment().getInstallmentNumber(),
+                        payment.getTransactionReference(),
+                        payment.getReceiptNumber(),
+                        payment.getPaymentDate(),
+                        payment.getPremiumPaid(),
+                        payment.getPenaltyPaid(),
+                        payment.getInstallment().getPaymentStatus()))
+                .toList();
+
+        return new PaymentResponse("This payment was already processed. No new charge was made.",
+                true, receipts, policyService.buildPolicyDetails(policy));
     }
 
     private void validateSelection(List<Long> selectedIds, List<PremiumInstallment> unpaid, BigDecimal customAmount) {
@@ -111,8 +168,9 @@ public class PaymentService {
     }
 
     private PaymentReceipt payInstallment(PremiumInstallment installment, BigDecimal customAmount,
-                                          String paymentMethod, LocalDate today) {
-        // Rule 5: charge the late penalty once (penaltyFor keeps an existing penalty unchanged)
+                                          String paymentMethod, LocalDate today, String transactionReference) {
+        // Rule 5: charge the late penalty once, on the premium still outstanding
+        // (penaltyFor keeps an already charged penalty unchanged)
         installment.setPenaltyAmount(PremiumCalculator.penaltyFor(installment, today));
 
         BigDecimal outstanding = installment.getOutstandingAmount();
@@ -126,10 +184,11 @@ public class PaymentService {
 
         // Rule 6: split the amount - penalty first, then premium
         BigDecimal penaltyAlreadyPaid = paymentRepository.sumPenaltyPaidByInstallmentId(installment.getInstallmentId());
-        BigDecimal penaltyStillDue = installment.getPenaltyAmount().subtract(penaltyAlreadyPaid);
+        BigDecimal penaltyStillDue = installment.getPenaltyAmount().subtract(penaltyAlreadyPaid).max(BigDecimal.ZERO);
         BigDecimal penaltyPart = amount.min(penaltyStillDue);
         BigDecimal premiumPart = amount.subtract(penaltyPart);
 
+        // The database requires premium_paid > 0 for every payment row
         if (premiumPart.signum() <= 0) {
             throw new BusinessRuleException("Amount must be more than the pending late penalty of " + penaltyStillDue + ".");
         }
@@ -141,11 +200,11 @@ public class PaymentService {
                 : PaymentStatus.PARTIALLY_PAID;
         installment.setPaymentStatus(newStatus);
 
-        // Save the payment in the history table (payment date and transaction details recorded automatically)
+        // Save the payment in the history table (rows are never changed afterwards)
         PremiumPayment payment = new PremiumPayment();
         payment.setInstallment(installment);
-        payment.setReceiptNumber(generateReference("REC"));
-        payment.setTransactionReference(generateReference("TXN"));
+        payment.setReceiptNumber(generateReceiptNumber());
+        payment.setTransactionReference(transactionReference);
         payment.setPaymentDate(today);
         payment.setPremiumPaid(premiumPart);
         payment.setPenaltyPaid(penaltyPart);
@@ -162,8 +221,8 @@ public class PaymentService {
                 newStatus);
     }
 
-    /** e.g. TXN-3F9A1C2B7D4E - random and unique enough; the database also has a UNIQUE constraint. */
-    private String generateReference(String prefix) {
-        return prefix + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
+    /** e.g. REC-3F9A1C2B7D4E */
+    private String generateReceiptNumber() {
+        return "REC-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
     }
 }

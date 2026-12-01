@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
+import java.util.List;
 
 public interface PremiumPaymentRepository extends JpaRepository<PremiumPayment, Long> {
 
@@ -24,4 +25,10 @@ public interface PremiumPaymentRepository extends JpaRepository<PremiumPayment, 
             WHERE p.installment.installmentId = :installmentId
             """)
     BigDecimal sumPenaltyPaidByInstallmentId(@Param("installmentId") Long installmentId);
+
+    // Payment history of a policy, newest first
+    List<PremiumPayment> findByInstallmentPolicyPolicyIdOrderByPaymentDateDescPaymentIdDesc(Long policyId);
+
+    // Payments created by one payment request (all their transaction references start with the same prefix)
+    List<PremiumPayment> findByTransactionReferenceStartingWithOrderByPaymentIdAsc(String prefix);
 }

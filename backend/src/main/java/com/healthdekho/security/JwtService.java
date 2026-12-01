@@ -29,7 +29,10 @@ public class JwtService {
 
     public JwtService(@Value("${app.jwt.secret}") String secret,
                       @Value("${app.jwt.expiration-minutes}") long expirationMinutes) {
-        // Throws an error at startup if the secret is shorter than 32 characters (256 bits)
+        // Stop at startup with a clear message if the secret is missing or too short (the value is never printed)
+        if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalStateException("JWT_SECRET is missing or shorter than 32 characters.");
+        }
         this.secretKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
         this.expirationMinutes = expirationMinutes;
     }

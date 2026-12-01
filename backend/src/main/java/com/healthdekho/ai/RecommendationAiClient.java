@@ -6,6 +6,8 @@ import com.healthdekho.exception.AiServiceException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.ResponseEntity;
+import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
@@ -27,6 +29,9 @@ import java.util.stream.Collectors;
 public class RecommendationAiClient {
 
     private static final Logger log = LoggerFactory.getLogger(RecommendationAiClient.class);
+
+    /** Change this whenever SYSTEM_PROMPT or the user prompt changes, so audits know which prompt was used. */
+    public static final String PROMPT_VERSION = "v2";
 
     private static final String SYSTEM_PROMPT = """
             You are an insurance advisor for HealthDekho.
@@ -52,23 +57,35 @@ public class RecommendationAiClient {
         return modelName;
     }
 
-    public List<AiSuggestion> getSuggestions(int age, RecommendationRequest request, List<InsuranceProduct> products) {
+    public AiRecommendationResult getSuggestions(int age, RecommendationRequest request, List<InsuranceProduct> products) {
         String userPrompt = buildUserPrompt(age, request, products);
 
         try {
-            // .entity(...) asks Spring AI to add JSON format instructions to the prompt
-            // and convert the AI's JSON answer into List<AiSuggestion>
-            List<AiSuggestion> suggestions = chatClient.prompt()
+            // .responseEntity(...) asks Spring AI to add JSON format instructions to the prompt,
+            // converts the AI's JSON answer into List<AiSuggestion>, and also gives us the raw response metadata
+            ResponseEntity<ChatResponse, List<AiSuggestion>> response = chatClient.prompt()
                     .system(SYSTEM_PROMPT)
                     .user(userPrompt)
                     .call()
-                    .entity(new ParameterizedTypeReference<List<AiSuggestion>>() {
+                    .responseEntity(new ParameterizedTypeReference<List<AiSuggestion>>() {
                     });
-            return (suggestions != null) ? suggestions : List.of();
+
+            List<AiSuggestion> suggestions = (response.entity() != null) ? response.entity() : List.of();
+            return new AiRecommendationResult(suggestions, reportedModelVersion(response.response()));
         } catch (Exception e) {
-            log.error("Bedrock call failed: {}", e.getMessage());
+            // Only the exception type is logged: AWS error messages never contain our keys, but we stay careful.
+            log.error("Bedrock call failed ({})", e.getClass().getSimpleName());
             throw new AiServiceException("AI recommendations are temporarily unavailable. Please try again later.", e);
         }
+    }
+
+    /** The model name Bedrock reports in its response, if any. Null when not reported (never guessed). */
+    private String reportedModelVersion(ChatResponse chatResponse) {
+        if (chatResponse == null || chatResponse.getMetadata() == null) {
+            return null;
+        }
+        String model = chatResponse.getMetadata().getModel();
+        return (model == null || model.isBlank()) ? null : model;
     }
 
     private String buildUserPrompt(int age, RecommendationRequest request, List<InsuranceProduct> products) {

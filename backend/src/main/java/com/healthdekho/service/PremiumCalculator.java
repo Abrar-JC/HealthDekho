@@ -1,5 +1,6 @@
 package com.healthdekho.service;
 
+import com.healthdekho.entity.PaymentStatus;
 import com.healthdekho.entity.PremiumFrequency;
 import com.healthdekho.entity.PremiumInstallment;
 
@@ -15,7 +16,7 @@ import java.time.Period;
  */
 public final class PremiumCalculator {
 
-    /** Late payment penalty = 10% of the installment premium. */
+    /** Late payment penalty = 10% of the OUTSTANDING premium of the installment. */
     public static final BigDecimal PENALTY_RATE = new BigDecimal("0.10");
 
     /** Grace period after the due date. */
@@ -30,9 +31,13 @@ public final class PremiumCalculator {
         return Period.between(dateOfBirth, today).getYears();
     }
 
-    /** Maturity date = start date + term (e.g. 2026-01-01 + 5 years = 2031-01-01). */
+    /**
+     * Maturity date = start date + term - 1 day (inclusive convention: the start day counts as day 1).
+     * e.g. 2026-11-20 + 20 years = 2046-11-20, minus 1 day = 2046-11-19.
+     * Leap years: Java clamps Feb 29 to Feb 28 in non-leap years, e.g. 2026-03-01 + 2 years - 1 day = 2028-02-29.
+     */
     public static LocalDate calculateMaturityDate(LocalDate startDate, int termYears) {
-        return startDate.plusYears(termYears);
+        return startDate.plusYears(termYears).minusDays(1);
     }
 
     /** Number of installments = installments per year x term (e.g. MONTHLY, 5 years = 60). */
@@ -65,28 +70,45 @@ public final class PremiumCalculator {
         return paymentDate.isAfter(gracePeriodEndDate);
     }
 
-    /** Penalty = 10% of the FULL installment premium (e.g. 850 -> 85.00). */
-    public static BigDecimal calculateLatePenalty(BigDecimal premiumAmount) {
-        return premiumAmount.multiply(PENALTY_RATE).setScale(2, RoundingMode.HALF_UP);
+    /** Penalty = 10% of the outstanding premium (e.g. 750 still unpaid -> 75.00). */
+    public static BigDecimal calculateLatePenalty(BigDecimal outstandingPremium) {
+        return outstandingPremium.multiply(PENALTY_RATE).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /**
+     * Premium of this installment that is still unpaid, penalties NOT included.
+     * Used only BEFORE a penalty is charged: until then, everything paid was premium.
+     * e.g. premium 1250, paid 500 -> 750
+     */
+    public static BigDecimal outstandingPremiumBeforePenalty(PremiumInstallment installment) {
+        return installment.getPremiumAmount().subtract(installment.getAmountPaid()).max(BigDecimal.ZERO);
     }
 
     /**
      * Penalty that applies if the installment is paid on the given date.
      * - Already charged before? keep that amount (it is charged only once).
-     * - Not charged yet and the payment is late? 10% of the premium.
+     * - Fully paid? never a new penalty.
+     * - Not charged yet and the payment is late? 10% of the OUTSTANDING premium.
+     *     e.g. premium 1250, 500 paid on time, rest paid late -> 10% of 750 = 75
      * - Otherwise: no penalty.
      */
     public static BigDecimal penaltyFor(PremiumInstallment installment, LocalDate paymentDate) {
         if (installment.getPenaltyAmount().signum() > 0) {
             return installment.getPenaltyAmount();
         }
+        if (installment.getPaymentStatus() == PaymentStatus.PAID) {
+            return BigDecimal.ZERO;
+        }
         if (isLate(installment.getGracePeriodEndDate(), paymentDate)) {
-            return calculateLatePenalty(installment.getPremiumAmount());
+            return calculateLatePenalty(outstandingPremiumBeforePenalty(installment));
         }
         return BigDecimal.ZERO;
     }
 
-    /** Amount needed to fully pay this installment on the given date (premium + penalty - already paid). */
+    /**
+     * Amount needed to fully pay this installment on the given date (premium + penalty - already paid).
+     * e.g. 1250 + 75 - 500 = 825
+     */
     public static BigDecimal amountDueOn(PremiumInstallment installment, LocalDate paymentDate) {
         BigDecimal total = installment.getPremiumAmount().add(penaltyFor(installment, paymentDate));
         BigDecimal due = total.subtract(installment.getAmountPaid());

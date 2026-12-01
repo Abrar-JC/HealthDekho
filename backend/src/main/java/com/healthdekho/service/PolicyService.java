@@ -3,9 +3,13 @@ package com.healthdekho.service;
 import com.healthdekho.dto.*;
 import com.healthdekho.entity.*;
 import com.healthdekho.exception.BusinessRuleException;
+import com.healthdekho.exception.DuplicatePolicyException;
 import com.healthdekho.exception.ResourceNotFoundException;
 import com.healthdekho.repository.CustomerPolicyRepository;
+import com.healthdekho.repository.PolicyRecommendationRepository;
 import com.healthdekho.repository.PremiumPaymentRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -19,6 +23,7 @@ import java.time.LocalDate;
 import java.time.Year;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -32,19 +37,24 @@ import java.util.stream.IntStream;
 @Service
 public class PolicyService {
 
+    private static final Logger log = LoggerFactory.getLogger(PolicyService.class);
+
     private static final int MAX_PAGE_SIZE = 50;
 
     private final CustomerPolicyRepository policyRepository;
     private final PremiumPaymentRepository paymentRepository;
+    private final PolicyRecommendationRepository recommendationRepository;
     private final ProductService productService;
     private final CurrentUserService currentUserService;
 
     public PolicyService(CustomerPolicyRepository policyRepository,
                          PremiumPaymentRepository paymentRepository,
+                         PolicyRecommendationRepository recommendationRepository,
                          ProductService productService,
                          CurrentUserService currentUserService) {
         this.policyRepository = policyRepository;
         this.paymentRepository = paymentRepository;
+        this.recommendationRepository = recommendationRepository;
         this.productService = productService;
         this.currentUserService = currentUserService;
     }
@@ -99,8 +109,9 @@ public class PolicyService {
         LocalDate today = LocalDate.now();
         LocalDate startDate = request.policyStartDate();
 
-        // 1. Business validations (throw BusinessRuleException -> HTTP 400)
+        // 1. Business validations (BusinessRuleException -> HTTP 400, DuplicatePolicyException -> HTTP 409)
         validateRegistration(customer, product, startDate, today);
+        PolicyRecommendation recommendation = findSelectedRecommendation(request.recommendationId(), customer, product);
 
         // 2. Calculations (deterministic - no AI involved)
         int term = product.getPolicyTermYears();
@@ -132,8 +143,17 @@ public class PolicyService {
                 .mapToObj(number -> buildInstallment(policy, number))
                 .forEach(policy::addInstallment);
 
-        // 5. Save - installments are saved too because of CascadeType.ALL
+        // 5. Save - installments are saved too because of CascadeType.ALL.
+        //    If another registration for the same customer + product wins a race, the database
+        //    UNIQUE(customer_id, product_id) rule fails here -> GlobalExceptionHandler returns 409.
         policyRepository.save(policy);
+
+        // 6. Audit: this AI recommendation was selected for registration
+        if (recommendation != null) {
+            log.info("AUDIT recommendation selected: recommendationId={}, customerId={}, productCode={}, policyNumber={}",
+                    recommendation.getRecommendationId(), customer.getCustomerId(),
+                    product.getProductCode(), policy.getPolicyNumber());
+        }
 
         return new PolicyRegistrationResponse(
                 policy.getPolicyNumber(),
@@ -165,10 +185,24 @@ public class PolicyService {
             throw new BusinessRuleException("Premium amount, sum insured and policy term must be positive.");
         }
 
-        // Duplicate rule: one policy per customer per product
+        // Duplicate rule: one policy per customer per product -> HTTP 409
         if (policyRepository.existsByCustomerCustomerIdAndProductProductId(customer.getCustomerId(), product.getProductId())) {
-            throw new BusinessRuleException("You have already registered for " + product.getPolicyName() + ".");
+            throw new DuplicatePolicyException("You have already registered for " + product.getPolicyName() + ".");
         }
+    }
+
+    /**
+     * When registering from an AI recommendation, the recommendation must belong to this customer
+     * and be for this product. Returns null when the registration did not come from a recommendation.
+     */
+    private PolicyRecommendation findSelectedRecommendation(Long recommendationId, Customer customer, InsuranceProduct product) {
+        if (recommendationId == null) {
+            return null;
+        }
+        return recommendationRepository.findById(recommendationId)
+                .filter(rec -> rec.getCustomer().getCustomerId().equals(customer.getCustomerId()))
+                .filter(rec -> rec.getProduct().getProductId().equals(product.getProductId()))
+                .orElseThrow(() -> new BusinessRuleException("This recommendation does not match the selected product."));
     }
 
     private PremiumInstallment buildInstallment(CustomerPolicy policy, int number) {
@@ -186,17 +220,17 @@ public class PolicyService {
     }
 
     /**
-     * Policy number format: HDK-<year>-<number>, e.g. HDK-2026-1004.
-     * Starts after the existing count and skips any number that is already taken.
+     * Policy number format: HDK-<year>-<12 random hex characters>, e.g. HDK-2026-3F9A1C2B7D4E (21 characters).
+     * Built from a random UUID, so two registrations at the same moment get different numbers
+     * (the old "count + 1" approach could give both the same number).
+     * The database UNIQUE(policy_number) rule stays as the final safety net.
      */
     private String generatePolicyNumber() {
-        int year = Year.now().getValue();
-        long next = 1001 + policyRepository.count();
-        String policyNumber = "HDK-" + year + "-" + next;
-        while (policyRepository.existsByPolicyNumber(policyNumber)) {
-            next++;
-            policyNumber = "HDK-" + year + "-" + next;
-        }
+        String policyNumber;
+        do {
+            String random = UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
+            policyNumber = "HDK-" + Year.now().getValue() + "-" + random;
+        } while (policyRepository.existsByPolicyNumber(policyNumber)); // practically never true
         return policyNumber;
     }
 

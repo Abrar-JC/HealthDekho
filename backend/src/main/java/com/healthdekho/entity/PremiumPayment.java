@@ -1,6 +1,7 @@
 package com.healthdekho.entity;
 
 import jakarta.persistence.*;
+import org.hibernate.annotations.Immutable;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -9,8 +10,10 @@ import java.time.LocalDateTime;
 /**
  * Maps to the "premium_payments" table - one payment transaction (history).
  * Rows are only ever inserted, never changed, so the payment history stays accurate.
+ * @Immutable: Hibernate never sends an UPDATE for this entity.
  */
 @Entity
+@Immutable
 @Table(name = "premium_payments")
 public class PremiumPayment {
 

@@ -37,6 +37,8 @@ public class SecurityConfig {
                         // Public URLs
                         .requestMatchers("/api/auth/login").permitAll()
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
+                        // Elastic Beanstalk health check. Only "health" is exposed, without details (see application.yml).
+                        .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         // Spring forwards errors (e.g. 403) to /error; it must be public or every error becomes 401
                         .requestMatchers("/error").permitAll()

@@ -50,3 +50,12 @@ export function statusColor(status) {
       return 'secondary';
   }
 }
+
+// A new random id (UUID) for one payment attempt, so a retried request is not paid twice.
+// crypto.randomUUID needs HTTPS or localhost; the fallback covers plain-HTTP test servers.
+export function newRequestId() {
+  if (window.crypto?.randomUUID) {
+    return window.crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => Math.floor(Math.random() * 16).toString(16));
+}

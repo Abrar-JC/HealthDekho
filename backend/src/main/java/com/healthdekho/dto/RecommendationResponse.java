@@ -5,8 +5,14 @@ import com.healthdekho.entity.PremiumFrequency;
 
 import java.math.BigDecimal;
 
-/** One recommended product (FR-2 D table). Product data comes from OUR database; only reason/suitability come from AI. */
+/**
+ * One recommended product (FR-2 D table). Product data comes from OUR database; only reason/suitability come from AI.
+ * recommendationId: the saved row, sent back when the customer registers from this recommendation.
+ * rank: 1 = best match (the order the AI returned, after our validation).
+ */
 public record RecommendationResponse(
+        Long recommendationId,
+        int rank,
         Long productId,
         String productCode,
         String policyName,
@@ -18,8 +24,11 @@ public record RecommendationResponse(
         String recommendationReason,
         String suitability
 ) {
-    public static RecommendationResponse from(InsuranceProduct product, String reason, String suitability) {
+    public static RecommendationResponse from(Long recommendationId, int rank, InsuranceProduct product,
+                                              String reason, String suitability) {
         return new RecommendationResponse(
+                recommendationId,
+                rank,
                 product.getProductId(),
                 product.getProductCode(),
                 product.getPolicyName(),

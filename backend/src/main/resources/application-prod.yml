@@ -1,0 +1,47 @@
+# ------------------------------------------------------------------
+# PRODUCTION profile - AWS Elastic Beanstalk (SPRING_PROFILES_ACTIVE=prod).
+#
+# Environment variables set on Elastic Beanstalk:
+#   AWS_REGION, SECRET_NAME, SPRING_PROFILES_ACTIVE, CORS_ALLOWED_ORIGINS,
+#   BEDROCK_CONVERSE_MODEL, INSURANCE_ADMIN_PASSWORD (or COMMON_PASSWORD), JWT_SECRET
+#
+# The secret SECRET_NAME (prod/capstone) in AWS Secrets Manager holds:
+#   SPRING_DATASOURCE_URL, SPRING_DATASOURCE_USERNAME, SPRING_DATASOURCE_PASSWORD,
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+#
+# The local .env file is NOT used here.
+# ------------------------------------------------------------------
+
+spring:
+  config:
+    # Reads the JSON secret BEFORE the datasource is created; each JSON key becomes a property.
+    # Not "optional:" -> if the secret cannot be read, startup stops with a clear error.
+    # The secret is read with the AWS default credentials chain (the Elastic Beanstalk instance role).
+    import: aws-secretsmanager:${SECRET_NAME:prod/capstone}
+
+  datasource:
+    # No defaults: a missing value stops startup with "Could not resolve placeholder ..."
+    url: ${SPRING_DATASOURCE_URL}
+    username: ${SPRING_DATASOURCE_USERNAME}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+
+  jpa:
+    # The company database already exists: only CHECK that our entities match it, never change it.
+    hibernate:
+      ddl-auto: validate
+
+  # Never run migrations or seed data against the shared production database.
+  flyway:
+    enabled: false
+  sql:
+    init:
+      mode: never
+
+app:
+  cors:
+    # Required: the frontend URL(s), comma separated, e.g. https://d123.cloudfront.net
+    allowed-origins: ${CORS_ALLOWED_ORIGINS}
+
+server:
+  # Elastic Beanstalk's nginx forwards to port 5000 by default
+  port: ${PORT:5000}

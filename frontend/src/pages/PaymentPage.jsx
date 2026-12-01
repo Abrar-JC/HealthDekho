@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import api, { getErrorMessage } from '../api/axiosClient';
 import Loading from '../components/Loading';
 import Message from '../components/Message';
-import { formatCurrency, formatDate, formatEnum, statusColor } from '../utils/format';
+import { formatCurrency, formatDate, formatEnum, newRequestId, statusColor } from '../utils/format';
 
 const PAYMENT_METHODS = ['UPI', 'CARD', 'NET_BANKING', 'CASH'];
 
@@ -23,6 +23,11 @@ export default function PaymentPage() {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [receipts, setReceipts] = useState([]);
+  const [history, setHistory] = useState([]);
+
+  // Id of the payment attempt in progress. Kept when the result is unknown (network error / server error),
+  // so clicking "Pay Now" again sends the SAME id and the backend does not charge twice.
+  const [paymentRequestId, setPaymentRequestId] = useState(null);
 
   // If we came from the dashboard with ?policy=..., load it straight away
   useEffect(() => {
@@ -37,13 +42,26 @@ export default function PaymentPage() {
     setReceipts([]);
     setSelectedIds([]);
     setPolicy(null);
+    setHistory([]);
+    setPaymentRequestId(null);
     try {
       const response = await api.get(`/policies/${encodeURIComponent(number.trim())}`);
       setPolicy(response.data);
+      await loadHistory(response.data.policyNumber);
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
       setLoading(false);
+    }
+  }
+
+  // Payment history of the policy (newest first)
+  async function loadHistory(number) {
+    try {
+      const response = await api.get('/payments', { params: { policyNumber: number } });
+      setHistory(response.data);
+    } catch (err) {
+      setError(getErrorMessage(err));
     }
   }
 
@@ -63,6 +81,7 @@ export default function PaymentPage() {
     } else {
       setSelectedIds([...selectedIds, id]);
     }
+    setPaymentRequestId(null); // a different selection is a new payment
   }
 
   // Total that will be paid for the ticked installments (full amounts, incl. penalty if late)
@@ -87,6 +106,10 @@ export default function PaymentPage() {
       return;
     }
 
+    // Reuse the id of an attempt whose result is unknown, otherwise start a new attempt
+    const requestId = paymentRequestId || newRequestId();
+    setPaymentRequestId(requestId);
+
     setPaying(true);
     setError('');
     setSuccess('');
@@ -96,14 +119,23 @@ export default function PaymentPage() {
         installmentIds: selectedIds,
         amount: amount ? Number(amount) : null,   // null = pay in full
         paymentMethod,
+        idempotencyKey: requestId,
       });
-      setSuccess(response.data.message);
+      setSuccess(response.data.message);   // also says so if this payment had already been processed
       setReceipts(response.data.receipts);
       setPolicy(response.data.policy);   // refresh the table with the new statuses
       setSelectedIds([]);
       setAmount('');
+      setPaymentRequestId(null);
+      await loadHistory(response.data.policy.policyNumber);
     } catch (err) {
       setError(getErrorMessage(err));
+      // 4xx = the server rejected the payment, nothing was charged -> next click is a new attempt.
+      // No response / 5xx = result unknown -> keep the id so a retry cannot pay twice.
+      const status = err.response?.status;
+      if (status && status < 500) {
+        setPaymentRequestId(null);
+      }
     } finally {
       setPaying(false);
     }
@@ -154,7 +186,8 @@ export default function PaymentPage() {
           {/* B. Payment schedule */}
           <h5>Premium Payment Schedule</h5>
           <p className="text-muted small">
-            Pay installments in order (oldest first). Paying after the grace period adds a 10% late penalty.
+            Pay installments in order (oldest first). Paying after the grace period adds a 10% late penalty
+            on the premium still outstanding.
           </p>
           <div className="table-responsive" style={{ maxHeight: 450, overflowY: 'auto' }}>
             <table className="table table-sm table-bordered bg-white align-middle">
@@ -209,7 +242,7 @@ export default function PaymentPage() {
                   <label className="form-label">Amount (optional, partial payment)</label>
                   <input type="number" min="1" step="0.01" className="form-control" value={amount}
                          disabled={selectedIds.length !== 1} placeholder="Full amount"
-                         onChange={(e) => setAmount(e.target.value)} />
+                         onChange={(e) => { setAmount(e.target.value); setPaymentRequestId(null); }} />
                 </div>
                 <div className="col-md-3">
                   <label className="form-label">Payment Method</label>
@@ -225,7 +258,46 @@ export default function PaymentPage() {
               </div>
             </div>
           )}
+
+          {/* D. Payment history */}
+          <PaymentHistory history={history} />
         </>
+      )}
+    </>
+  );
+}
+
+function PaymentHistory({ history }) {
+  return (
+    <>
+      <h5 className="mt-4">Payment History</h5>
+      {history.length === 0 ? (
+        <div className="alert alert-light border">No payments have been made for this policy yet.</div>
+      ) : (
+        <div className="table-responsive">
+          <table className="table table-sm table-bordered bg-white align-middle">
+            <thead className="table-light">
+              <tr>
+                <th>Payment Date</th><th>Installment</th><th>Transaction Ref</th><th>Receipt No.</th>
+                <th>Premium Paid</th><th>Penalty Paid</th><th>Total Paid</th><th>Method</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((p) => (
+                <tr key={p.transactionReference}>
+                  <td>{formatDate(p.paymentDate)}</td>
+                  <td>#{p.installmentNumber}</td>
+                  <td className="small">{p.transactionReference}</td>
+                  <td>{p.receiptNumber}</td>
+                  <td>{formatCurrency(p.premiumPaid)}</td>
+                  <td>{formatCurrency(p.penaltyPaid)}</td>
+                  <td className="fw-semibold">{formatCurrency(p.totalPaid)}</td>
+                  <td>{formatEnum(p.paymentMethod)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </>
   );

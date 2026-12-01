@@ -9,6 +9,7 @@ import com.healthdekho.security.Role;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -37,6 +38,11 @@ public class AuthService {
                        JwtService jwtService,
                        @Value("${app.auth.common-password}") String commonPassword,
                        @Value("${app.auth.admin-email}") String adminEmail) {
+        // Fail at startup (not at the first login) with a clear message. The value itself is never printed.
+        if (!StringUtils.hasText(commonPassword)) {
+            throw new IllegalStateException(
+                    "The login password is not configured. Set COMMON_PASSWORD (or INSURANCE_ADMIN_PASSWORD).");
+        }
         this.customerRepository = customerRepository;
         this.jwtService = jwtService;
         this.commonPassword = commonPassword;

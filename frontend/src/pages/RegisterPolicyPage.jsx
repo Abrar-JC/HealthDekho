@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import api, { getErrorMessage } from '../api/axiosClient';
 import Loading from '../components/Loading';
 import Message from '../components/Message';
@@ -10,6 +10,9 @@ import { formatCurrency, formatDate, formatEnum, todayIso } from '../utils/forma
 // Only the start date can be changed; the backend recalculates maturity date and total premium.
 export default function RegisterPolicyPage() {
   const { productId } = useParams(); // from the URL /register/:productId
+  const [searchParams] = useSearchParams();
+  const recommendationId = searchParams.get('recommendationId'); // set when coming from AI recommendations
+  const [alreadyRegistered, setAlreadyRegistered] = useState(false);
 
   const [customer, setCustomer] = useState(null);
   const [preview, setPreview] = useState(null);
@@ -52,10 +55,15 @@ export default function RegisterPolicyPage() {
     setSubmitting(true);
     setError('');
     try {
-      const response = await api.post('/policies', { productId: Number(productId), policyStartDate: startDate });
+      const response = await api.post('/policies', {
+        productId: Number(productId),
+        policyStartDate: startDate,
+        recommendationId: recommendationId ? Number(recommendationId) : null,
+      });
       setSuccess(response.data);
     } catch (err) {
       setError(getErrorMessage(err)); // e.g. age not eligible, already registered
+      setAlreadyRegistered(err.response?.status === 409); // 409 Conflict = customer already has this policy
     } finally {
       setSubmitting(false);
     }
@@ -86,6 +94,11 @@ export default function RegisterPolicyPage() {
     <>
       <h3 className="mb-3">Policy Registration</h3>
       <Message type="danger" text={error} onClose={() => setError('')} />
+      {alreadyRegistered && (
+        <p>
+          You can find it on your dashboard: <Link to="/dashboard">Go to My Policies</Link>
+        </p>
+      )}
 
       {customer && preview && (
         <form onSubmit={handleSubmit}>

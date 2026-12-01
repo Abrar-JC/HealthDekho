@@ -1,5 +1,6 @@
 package com.healthdekho.exception;
 
+import org.hibernate.exception.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
@@ -75,11 +76,47 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.UNAUTHORIZED, "Invalid email or password.");
     }
 
-    // 409 - database constraint broken (e.g. duplicate policy for same customer + product)
+    // 409 - customer already has this product (checked in PolicyService)
+    @ExceptionHandler(DuplicatePolicyException.class)
+    public ResponseEntity<ErrorResponse> handleDuplicatePolicy(DuplicatePolicyException ex) {
+        return build(HttpStatus.CONFLICT, ex.getMessage());
+    }
+
+    /**
+     * A database rule was broken while saving. We look at WHICH rule:
+     *  - uk_customer_product      -> 409, duplicate registration (two registrations at the same moment)
+     *  - any other UNIQUE rule    -> 409, the record already exists
+     *  - anything else            -> 400, the data is not valid for the database
+     * Only the constraint name / SQL state is logged, never the data values.
+     */
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ErrorResponse> handleDataIntegrity(DataIntegrityViolationException ex) {
-        log.warn("Database constraint violation: {}", ex.getMostSpecificCause().getMessage());
-        return build(HttpStatus.CONFLICT, "The data could not be saved because it breaks a database rule.");
+        ConstraintViolationException violation = findConstraintViolation(ex);
+        String constraint = (violation != null && violation.getConstraintName() != null)
+                ? violation.getConstraintName().toLowerCase() : "";
+        String sqlState = (violation != null) ? violation.getSQLState() : null;
+        log.warn("Database constraint violation: constraint={}, sqlState={}", constraint, sqlState);
+
+        if (constraint.equals(DUPLICATE_POLICY_CONSTRAINT)) {
+            return build(HttpStatus.CONFLICT, "You have already registered for this policy.");
+        }
+        if (UNIQUE_VIOLATION_SQL_STATE.equals(sqlState)) {
+            return build(HttpStatus.CONFLICT, "This record already exists.");
+        }
+        return build(HttpStatus.BAD_REQUEST, "The data could not be saved because it breaks a database rule.");
+    }
+
+    private static final String DUPLICATE_POLICY_CONSTRAINT = "uk_customer_product";
+    private static final String UNIQUE_VIOLATION_SQL_STATE = "23505"; // PostgreSQL code for unique_violation
+
+    /** Walks the exception causes to find Hibernate's ConstraintViolationException (it knows the constraint name). */
+    private ConstraintViolationException findConstraintViolation(Throwable ex) {
+        for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ConstraintViolationException violation) {
+                return violation;
+            }
+        }
+        return null;
     }
 
     // 503 - database is down or unreachable

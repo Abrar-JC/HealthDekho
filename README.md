@@ -16,11 +16,14 @@ HealthDekho/
 │   │   ├── ai/                    Spring AI client (the ONLY class that calls Bedrock)
 │   │   ├── security/              JWT + Spring Security config
 │   │   ├── exception/             Custom exceptions + GlobalExceptionHandler
-│   │   └── config/                Swagger config
+│   │   └── config/                Swagger + AWS credentials config
 │   ├── src/main/resources/
-│   │   ├── application.yml        Configuration (values come from environment / .env)
+│   │   ├── application.yml        Common configuration
+│   │   ├── application-local.yml  Local profile (default): localhost DB, Flyway, backend/.env
+│   │   ├── application-prod.yml   AWS profile: Secrets Manager, no Flyway, ddl-auto=validate
 │   │   └── db/migration/          Flyway SQL: V1 = schema.sql, V2 = data.sql (unchanged)
-│   └── .env.example               Copy to .env and fill in
+│   ├── docs/optional-migrations/  Proposed schema changes - NEVER run automatically
+│   └── .env.example               Copy to .env and fill in (local only)
 └── frontend/                      React app (port 5173)
     └── src/
         ├── api/axiosClient.js     Axios + JWT token handling
@@ -74,7 +77,8 @@ Every user logs in with the same password: the `COMMON_PASSWORD` value in `backe
 ## REST API
 
 | Method | URL | Who | Feature |
-|---|---|---|
+|---|---|---|---|
+| GET | /actuator/health | public | Health check for Elastic Beanstalk → `{"status":"UP"}` |
 | POST | /api/auth/login | public | FR-1 A Login |
 | GET | /api/customers/me | logged in | Profile (pre-fills registration) |
 | GET | /api/policies/my | customer | FR-1 B Dashboard |
@@ -84,7 +88,8 @@ Every user logs in with the same password: the `COMMON_PASSWORD` value in `backe
 | GET | /api/policies/preview?productId=&startDate= | customer | FR-3 calculated values |
 | POST | /api/policies | customer | FR-3 Register policy |
 | GET | /api/policies/{policyNumber} | owner / admin | FR-4 A/B Details + schedule |
-| POST | /api/payments | owner / admin | FR-4 C Pay installments |
+| POST | /api/payments | owner / admin | FR-4 C Pay installments (send `idempotencyKey` to make retries safe) |
+| GET | /api/payments?policyNumber= | owner / admin | FR-4 Payment history |
 | GET | /api/policies/search?policyNumber=&customerName=&dateOfBirth=&page=&size= | logged in | FR-5 Search |
 
 ## Business rules
@@ -92,18 +97,20 @@ Every user logs in with the same password: the `COMMON_PASSWORD` value in `backe
 | Rule | Where in code |
 |---|---|
 | Age = completed years (`Period.between`) | `PremiumCalculator.calculateAge` |
-| Maturity date = start date + term | `PremiumCalculator.calculateMaturityDate` |
+| Maturity date = start date + term − 1 day (inclusive), e.g. 2026-11-20 + 20 years → 2046-11-19 | `PremiumCalculator.calculateMaturityDate` |
 | Total premium = premium × installments per year × term | `PremiumCalculator.calculateTotalPremium` |
 | Installment N due = start + (N-1) × 1/3/6/12 months; grace = due + 1 month | `PremiumCalculator.calculateDueDate / calculateGracePeriodEnd` |
-| Late (after grace end) → penalty 10% of the full installment premium, charged once | `PremiumCalculator.penaltyFor` |
-| One policy per customer per product (DB `UNIQUE(customer_id, product_id)`) | `PolicyService.validateRegistration`, `ProductService.findAvailableProducts` |
+| Late (after grace end) → penalty 10% of the **outstanding** premium, charged once, never on a paid installment. e.g. 1250 premium, 500 paid → penalty 75, still due 825 | `PremiumCalculator.penaltyFor` |
+| One policy per customer per product → HTTP 409 (service check + DB `UNIQUE(customer_id, product_id)` for simultaneous requests) | `PolicyService.validateRegistration`, `GlobalExceptionHandler.handleDataIntegrity` |
+| Policy number `HDK-<year>-<12 random hex>` from a UUID (safe for simultaneous registrations) | `PolicyService.generatePolicyNumber` |
 | Entry age must be within product min/max | `PolicyService.validateRegistration` |
 | Start date: today or future, never past | `PolicyRegistrationRequest` (`@FutureOrPresent`) + service |
 | Pay oldest installment first; several selected → each paid in full; partial only for one | `PaymentService.validateSelection` |
 | Penalty is collected first, then premium; can't pay more than outstanding | `PaymentService.payInstallment` |
+| Same payment request sent twice (same `idempotencyKey`) → processed once; payment rows are never updated (`@Immutable`) | `PaymentService.makePayment` |
 | OVERDUE is worked out from today's date (stored status can be stale) | `PremiumInstallment.getCurrentStatus` |
 | Policy is FULLY_PAID only when every installment is PAID | `PolicyService.calculatePaymentStatus` |
-| AI only ranks/explains; products not in our eligible list are dropped; AI failure → error, nothing saved | `RecommendationService.recommend` |
+| AI only ranks/explains; invented products, duplicates and incomplete answers are dropped (max 3); AI failure → 503, nothing saved | `RecommendationService.recommend` |
 
 ## How it works (request flow)
 
@@ -115,7 +122,11 @@ Every user logs in with the same password: the `COMMON_PASSWORD` value in `backe
 
 **Payment (FR-4):** `PaymentService.makePayment` locks the policy row (`SELECT ... FOR UPDATE`) so the same installment can't be paid twice at once, validates the selection, applies the penalty, splits the amount into penalty and premium, updates the installment and inserts a `premium_payments` row (the history). It all runs in one transaction.
 
-**AI (FR-2):** Java first filters the products (active, not owned, age-eligible). `RecommendationAiClient` sends the customer inputs and that list to Bedrock, and Spring AI converts the JSON answer into `List<AiSuggestion>`. The service keeps only codes that exist in the list, saves them to `policy_recommendations`, and returns them.
+*Retry protection (idempotency):* the browser creates a UUID for each payment attempt and sends it as `idempotencyKey`. Every transaction reference of that attempt is `TXN-<key>-<installment no.>`. Before paying, the service (still holding the policy lock) looks for references with that prefix; if they exist, it returns the original receipts and charges nothing. The existing `UNIQUE(transaction_reference)` rule is the final safety net, so no schema change was needed. The page keeps the same key after a network/server error and makes a new one after a success or a rejected request. *Limitation:* requests sent without a key (e.g. from Swagger) get a random key, so they are not retry-protected.
+
+**AI (FR-2):** Java first filters the products (active, not owned, age-eligible). `RecommendationAiClient` sends the customer inputs and that list to Bedrock, and Spring AI converts the JSON answer into `List<AiSuggestion>`. The service keeps only valid, unique codes from that list (max 3), saves them to `policy_recommendations`, and returns them with a rank.
+
+*Audit trail (within the existing table):* `customer_goal` stores goals + preferred term + preferred type, `customer_age` the age, `ai_model` the Bedrock model id, `created_at` the time. The request id, rank, prompt version (`RecommendationAiClient.PROMPT_VERSION`) and model version (only if Bedrock reports it - never guessed) are returned by the API and written to the log as `AUDIT recommendation: ...`. Registering from a recommendation sends its `recommendationId`; the backend checks it belongs to the customer and product and logs `AUDIT recommendation selected: ...`. Storing these extra fields in the database needs new columns - see the **not applied** proposal in `backend/docs/optional-migrations/PROPOSAL_recommendation_audit.sql`.
 
 ## Java 21 features used
 
@@ -126,10 +137,49 @@ Every user logs in with the same password: the `COMMON_PASSWORD` value in `backe
 - **java.time**: `LocalDate`, `Period`, `YearMonth` (premium period)
 - **BigDecimal** for all money; **Optional** for lookups; **Streams/Collectors** (`toSet`, `toMap`, `groupingBy`)
 
-## Deploying to AWS (later)
+## Configuration profiles
 
-- Database: Amazon RDS for PostgreSQL 17 → set `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`.
-- Backend: build with `mvnw.cmd package` and run the jar (Elastic Beanstalk / App Runner / EC2). Give the server an IAM role with `bedrock:InvokeModel` and leave the AWS keys empty.
-- Frontend: set `VITE_API_URL` to the backend URL, run `npm run build`, and host `dist/` on S3 + CloudFront. Set `CORS_ALLOWED_ORIGINS` on the backend to the frontend URL.
+| | `local` (default) | `prod` (`SPRING_PROFILES_ACTIVE=prod`) |
+|---|---|---|
+| Database | localhost:5432/healthdekho from `backend/.env` | Company RDS; credentials from AWS Secrets Manager |
+| Schema | Flyway creates it (V1 + V2), Hibernate `ddl-auto: none` | **Flyway off**, Hibernate `ddl-auto: validate` (checks, never changes), `sql.init.mode: never` |
+| Port | 8080 | `${PORT:5000}` (Elastic Beanstalk) |
+| `.env` file | loaded | not used |
+| CORS | http://localhost:5173 | `CORS_ALLOWED_ORIGINS` (required) |
+
+Missing essential configuration stops the application at startup with a clear message (the values are never printed): unreadable secret, missing `SPRING_DATASOURCE_*` / `CORS_ALLOWED_ORIGINS`, `JWT_SECRET` shorter than 32 characters, or no login password.
+
+## Deploying to AWS (Elastic Beanstalk + CloudFront)
+
+### Backend - Elastic Beanstalk (Java 21)
+1. Build: `cd backend` → `mvnw.cmd -DskipTests package` → upload `target/healthdekho-backend-1.0.0.jar`.
+2. Environment properties:
+
+| Variable | Value |
+|---|---|
+| `SPRING_PROFILES_ACTIVE` | `prod` |
+| `AWS_REGION` | `ap-south-1` |
+| `SECRET_NAME` | `prod/capstone` |
+| `CORS_ALLOWED_ORIGINS` | the CloudFront URL, e.g. `https://d123abc.cloudfront.net` |
+| `BEDROCK_CONVERSE_MODEL` | `global.anthropic.claude-haiku-4-5-20251001-v1:0` |
+| `INSURANCE_ADMIN_PASSWORD` *or* `COMMON_PASSWORD` | the common login password (`COMMON_PASSWORD` wins if both are set) |
+| `JWT_SECRET` | a new random string of 32+ characters (never reuse the local one) |
+| `ADMIN_EMAIL` | optional, default `admin@healthdekho.com` |
+
+`COMMON_PASSWORD` and `JWT_SECRET` may instead be added as keys to the `prod/capstone` secret - every key of the secret becomes a configuration property.
+
+3. The secret `prod/capstone` (JSON) provides `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, and optionally `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. It is loaded by Spring Cloud AWS (`spring.config.import: aws-secretsmanager:...`) **before** the datasource is created.
+4. Credentials:
+   - The secret is always read with the AWS default credentials chain → the **EC2 instance role** needs `secretsmanager:GetSecretValue` on `prod/capstone`. (No circular dependency: no key from the secret is needed to read the secret.)
+   - Bedrock uses the keys from the secret if they are present, otherwise the instance role (`config/AwsCredentialsConfig`). Without keys, the role needs `bedrock:InvokeModel` for the Claude Haiku 4.5 inference profile and its foundation model.
+5. Health check path: `/actuator/health` (returns `{"status":"UP"}`, or 503 if the database is unreachable).
+6. Production never runs migrations: Flyway is disabled. The schema must already match `schema.sql`; `ddl-auto=validate` stops startup if it does not.
+
+### Frontend - S3 + CloudFront
+1. Leave `VITE_API_URL` empty → the app calls `/api` on its own domain. Run `npm run build` and upload `dist/` to S3.
+2. CloudFront: default behavior → S3; behavior `/api/*` → the Elastic Beanstalk environment (allow all HTTP methods, forward the `Authorization` header, caching disabled).
+3. For React routes such as `/dashboard`, add CloudFront custom error responses 403 and 404 → `/index.html` with status 200.
+
+(If you cannot route `/api/*` through CloudFront, set `VITE_API_URL=https://<backend-url>/api` before building.)
 
 Out of scope: claims (FE-1). The `insurance_claims` table exists in the schema, but no code uses it.
