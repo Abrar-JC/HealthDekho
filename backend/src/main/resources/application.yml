@@ -50,6 +50,11 @@ spring:
 
 # Our own application settings
 app:
+  auth:
+    # Every user logs in with this ONE password (the database has no password column).
+    common-password: ${COMMON_PASSWORD}
+    # The admin is not stored in the database; this email logs in as ADMIN.
+    admin-email: ${ADMIN_EMAIL:admin@healthdekho.com}
   jwt:
     # Must be at least 32 characters long (256 bits) for HMAC-SHA256.
     secret: ${JWT_SECRET}

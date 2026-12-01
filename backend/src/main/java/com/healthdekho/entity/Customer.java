@@ -6,15 +6,12 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 /**
- * Maps to the "customers" table.
- * The admin user is also stored here, with role = "ADMIN".
+ * Maps to the "customers" table (exactly the columns in schema.sql).
+ * There is no password column: every user logs in with the common password from .env.
  */
 @Entity
 @Table(name = "customers")
 public class Customer {
-
-    public static final String ROLE_CUSTOMER = "CUSTOMER";
-    public static final String ROLE_ADMIN = "ADMIN";
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY) // PostgreSQL generates the id
@@ -36,19 +33,9 @@ public class Customer {
     @Column(name = "address")
     private String address;
 
-    @Column(name = "password_hash", nullable = false)
-    private String passwordHash;
-
-    @Column(name = "role", nullable = false)
-    private String role;
-
     // Filled by the database default (CURRENT_TIMESTAMP)
     @Column(name = "created_at", insertable = false, updatable = false)
     private LocalDateTime createdAt;
-
-    public boolean isAdmin() {
-        return ROLE_ADMIN.equals(role);
-    }
 
     // ----- Getters and setters -----
 
@@ -69,12 +56,6 @@ public class Customer {
 
     public String getAddress() { return address; }
     public void setAddress(String address) { this.address = address; }
-
-    public String getPasswordHash() { return passwordHash; }
-    public void setPasswordHash(String passwordHash) { this.passwordHash = passwordHash; }
-
-    public String getRole() { return role; }
-    public void setRole(String role) { this.role = role; }
 
     public LocalDateTime getCreatedAt() { return createdAt; }
 }

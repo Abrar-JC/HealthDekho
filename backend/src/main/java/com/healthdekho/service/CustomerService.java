@@ -19,7 +19,7 @@ public class CustomerService {
     }
 
     public CustomerProfileResponse getMyProfile() {
-        Customer customer = currentUserService.getCurrentUser();
+        Customer customer = currentUserService.getCurrentCustomer();
         int age = PremiumCalculator.calculateAge(customer.getDateOfBirth(), LocalDate.now());
         return CustomerProfileResponse.from(customer, age);
     }

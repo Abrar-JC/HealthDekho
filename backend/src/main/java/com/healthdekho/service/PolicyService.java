@@ -55,7 +55,7 @@ public class PolicyService {
 
     @Transactional(readOnly = true)
     public List<PolicyResponse> getMyPolicies() {
-        Customer customer = currentUserService.getCurrentUser();
+        Customer customer = currentUserService.getCurrentCustomer();
         return policyRepository.findByCustomerCustomerIdOrderByPolicyStartDateDesc(customer.getCustomerId())
                 .stream()
                 .map(PolicyResponse::from)
@@ -94,7 +94,7 @@ public class PolicyService {
      */
     @Transactional
     public PolicyRegistrationResponse registerPolicy(PolicyRegistrationRequest request) {
-        Customer customer = currentUserService.getCurrentUser();
+        Customer customer = currentUserService.getCurrentCustomer();
         InsuranceProduct product = productService.getActiveProduct(request.productId());
         LocalDate today = LocalDate.now();
         LocalDate startDate = request.policyStartDate();
@@ -217,9 +217,12 @@ public class PolicyService {
      * We answer "not found" (not "forbidden") so customers cannot guess other policy numbers.
      */
     public void checkAccess(CustomerPolicy policy) {
-        Customer user = currentUserService.getCurrentUser();
-        boolean isOwner = policy.getCustomer().getCustomerId().equals(user.getCustomerId());
-        if (!user.isAdmin() && !isOwner) {
+        if (currentUserService.isAdmin()) {
+            return;
+        }
+        Customer customer = currentUserService.getCurrentCustomer();
+        boolean isOwner = policy.getCustomer().getCustomerId().equals(customer.getCustomerId());
+        if (!isOwner) {
             throw policyNotFound(policy.getPolicyNumber());
         }
     }
@@ -303,14 +306,16 @@ public class PolicyService {
             throw new BusinessRuleException("Customer name must have at least 2 characters.");
         }
 
-        Customer user = currentUserService.getCurrentUser();
+        // Admin: no customer row, sees everything. Customer: only their own policies.
+        boolean isAdmin = currentUserService.isAdmin();
+        Long customerId = isAdmin ? null : currentUserService.getCurrentCustomer().getCustomerId();
         int pageSize = Math.min(Math.max(size, 1), MAX_PAGE_SIZE);   // bounded result size
         int pageNumber = Math.max(page, 0);
 
         // --- Search 1 and 3: by policy number (single record, Optional) ---
         if (hasPolicyNumber) {
             List<PolicySearchResult> results = policyRepository.findByPolicyNumberIgnoreCase(policyNumber.trim())
-                    .filter(policy -> user.isAdmin() || policy.getCustomer().getCustomerId().equals(user.getCustomerId()))
+                    .filter(policy -> isAdmin || policy.getCustomer().getCustomerId().equals(customerId))
                     .filter(policy -> dateOfBirth == null || policy.getCustomer().getDateOfBirth().equals(dateOfBirth))
                     .map(this::toSearchResult)
                     .stream()
@@ -320,10 +325,10 @@ public class PolicyService {
 
         // --- Search 2: by customer name (many records, paginated) ---
         Pageable pageable = PageRequest.of(pageNumber, pageSize, Sort.by("policyNumber"));
-        Page<CustomerPolicy> policies = user.isAdmin()
+        Page<CustomerPolicy> policies = isAdmin
                 ? policyRepository.findByCustomerCustomerNameContainingIgnoreCase(customerName.trim(), pageable)
                 : policyRepository.findByCustomerCustomerIdAndCustomerCustomerNameContainingIgnoreCase(
-                        user.getCustomerId(), customerName.trim(), pageable);
+                        customerId, customerName.trim(), pageable);
 
         return PageResponse.from(policies.map(this::toSearchResult));
     }

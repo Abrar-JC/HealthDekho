@@ -12,8 +12,7 @@ public record CustomerProfileResponse(
         int age,
         String email,
         String phoneNumber,
-        String address,
-        String role
+        String address
 ) {
     public static CustomerProfileResponse from(Customer customer, int age) {
         return new CustomerProfileResponse(
@@ -23,7 +22,6 @@ public record CustomerProfileResponse(
                 age,
                 customer.getEmail(),
                 customer.getPhoneNumber(),
-                customer.getAddress(),
-                customer.getRole());
+                customer.getAddress());
     }
 }

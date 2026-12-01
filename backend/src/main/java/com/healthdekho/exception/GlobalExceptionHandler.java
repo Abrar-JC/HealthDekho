@@ -79,7 +79,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ErrorResponse> handleDataIntegrity(DataIntegrityViolationException ex) {
         log.warn("Database constraint violation: {}", ex.getMostSpecificCause().getMessage());
-        return build(HttpStatus.CONFLICT, "This action conflicts with existing data (for example, a duplicate record).");
+        return build(HttpStatus.CONFLICT, "The data could not be saved because it breaks a database rule.");
     }
 
     // 503 - database is down or unreachable

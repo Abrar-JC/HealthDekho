@@ -5,19 +5,18 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.core.userdetails.UserDetails;
-import org.springframework.security.core.userdetails.UsernameNotFoundException;
-import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.util.List;
 
 /**
  * Runs once for EVERY request, before the controller.
  *
  * 1. Reads the header "Authorization: Bearer <token>".
- * 2. If the token is valid, loads the user and tells Spring Security
+ * 2. If the token is valid, reads the email and role from it and tells Spring Security
  *    "this request is from user X with role Y".
  * 3. If there is no token / bad token, the request continues as anonymous,
  *    and Spring Security returns 401 for protected URLs.
@@ -25,11 +24,9 @@ import java.io.IOException;
 public class JwtAuthFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
-    private final CustomUserDetailsService userDetailsService;
 
-    public JwtAuthFilter(JwtService jwtService, CustomUserDetailsService userDetailsService) {
+    public JwtAuthFilter(JwtService jwtService) {
         this.jwtService = jwtService;
-        this.userDetailsService = userDetailsService;
     }
 
     @Override
@@ -42,18 +39,15 @@ public class JwtAuthFilter extends OncePerRequestFilter {
             String token = header.substring(7); // remove "Bearer "
 
             if (jwtService.isTokenValid(token)) {
-                try {
-                    String email = jwtService.extractEmail(token);
-                    UserDetails user = userDetailsService.loadUserByUsername(email);
+                String email = jwtService.extractEmail(token);
+                String role = jwtService.extractRole(token);
 
-                    UsernamePasswordAuthenticationToken authentication =
-                            new UsernamePasswordAuthenticationToken(user, null, user.getAuthorities());
-                    authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                // "ROLE_CUSTOMER" / "ROLE_ADMIN" is what hasRole("CUSTOMER") / hasRole("ADMIN") checks
+                SimpleGrantedAuthority authority = new SimpleGrantedAuthority("ROLE_" + role);
+                UsernamePasswordAuthenticationToken authentication =
+                        new UsernamePasswordAuthenticationToken(email, null, List.of(authority));
 
-                    SecurityContextHolder.getContext().setAuthentication(authentication);
-                } catch (UsernameNotFoundException e) {
-                    // User was deleted after the token was issued -> treat as not logged in
-                }
+                SecurityContextHolder.getContext().setAuthentication(authentication);
             }
         }
 

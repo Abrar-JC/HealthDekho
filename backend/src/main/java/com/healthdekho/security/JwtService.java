@@ -51,6 +51,11 @@ public class JwtService {
         return parseClaims(token).getSubject();
     }
 
+    /** Reads the role ("CUSTOMER" or "ADMIN") from a token. */
+    public String extractRole(String token) {
+        return parseClaims(token).get("role", String.class);
+    }
+
     /** True if the signature is correct and the token has not expired. */
     public boolean isTokenValid(String token) {
         try {

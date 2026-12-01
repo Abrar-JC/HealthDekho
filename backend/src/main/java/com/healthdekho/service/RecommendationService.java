@@ -49,7 +49,7 @@ public class RecommendationService {
 
     @Transactional
     public RecommendationResult recommend(RecommendationRequest request) {
-        Customer customer = currentUserService.getCurrentUser();
+        Customer customer = currentUserService.getCurrentCustomer();
         LocalDate today = LocalDate.now();
 
         if (request.dateOfBirth() == null && !StringUtils.hasText(request.insuranceGoals())

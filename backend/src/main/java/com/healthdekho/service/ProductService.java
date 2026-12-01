@@ -34,7 +34,7 @@ public class ProductService {
     /** Active products the logged-in customer has NOT registered yet. */
     @Transactional(readOnly = true)
     public List<ProductResponse> getAvailableProducts() {
-        Customer customer = currentUserService.getCurrentUser();
+        Customer customer = currentUserService.getCurrentCustomer();
         return findAvailableProducts(customer).stream()
                 .map(ProductResponse::from)
                 .toList();

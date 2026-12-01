@@ -19,7 +19,7 @@ HealthDekho/
 │   │   └── config/                Swagger config
 │   ├── src/main/resources/
 │   │   ├── application.yml        Configuration (values come from environment / .env)
-│   │   └── db/migration/          Flyway SQL: V1 schema, V2 sample data, V3 login + indexes
+│   │   └── db/migration/          Flyway SQL: V1 = schema.sql, V2 = data.sql (unchanged)
 │   └── .env.example               Copy to .env and fill in
 └── frontend/                      React app (port 5173)
     └── src/
@@ -32,12 +32,18 @@ HealthDekho/
 ## Run locally
 
 ### 1. Database
-In pgAdmin, create an empty database named **healthdekho**. Flyway creates all tables and sample data automatically on the first start.
+Create an empty **UTF8** database named **healthdekho**. Flyway creates all tables and sample data automatically on the first start.
+
+```sql
+CREATE DATABASE healthdekho TEMPLATE template0 ENCODING 'UTF8'
+    LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LC_COLLATE 'C' LC_CTYPE 'C';
+```
+UTF8 matters on Windows: there PostgreSQL defaults to `WIN1252`, which cannot store characters such as `₹` that the AI writes in its answers. (AWS RDS uses UTF8 by default.)
 
 ### 2. Backend
 ```bash
 cd backend
-copy .env.example .env        # then edit .env: DB password, JWT secret, AWS keys
+copy .env.example .env        # then edit .env: DB password, COMMON_PASSWORD, JWT secret, AWS keys
 mvnw.cmd spring-boot:run      # Windows   (Mac/Linux: ./mvnw spring-boot:run)
 ```
 - API: http://localhost:8080
@@ -54,19 +60,21 @@ Open http://localhost:5173
 
 ## Demo logins
 
-| User | Email | Password | Notes |
-|---|---|---|---|
-| Rahul Sharma | rahul@gmail.com | rahul1001 | Has HDK-2026-1001 (2 installments paid) |
-| Priya Verma | priya@gmail.com | priya1001 | Has HDK-2026-1002 (1st installment paid late, with penalty) |
-| Amit Kumar | amit@gmail.com | amit1001 | Has HDK-2026-1003 |
-| Neha Singh | neha@gmail.com | neha1001 | No policies |
-| Vikas Mehta | vikas@gmail.com | vikas1001 | No policies |
-| Admin | admin@healthdekho.com | admin1001 | Can search and pay for any policy |
+Every user logs in with the same password: the `COMMON_PASSWORD` value in `backend/.env`.
+
+| User | Email | Notes |
+|---|---|---|
+| Rahul Sharma | rahul@gmail.com | Has HDK-2026-1001 (2 installments paid) |
+| Priya Verma | priya@gmail.com | Has HDK-2026-1002 (1st installment paid late, with penalty) |
+| Amit Kumar | amit@gmail.com | Has HDK-2026-1003 |
+| Neha Singh | neha@gmail.com | No policies |
+| Vikas Mehta | vikas@gmail.com | No policies |
+| Admin | admin@healthdekho.com (`ADMIN_EMAIL`) | Not stored in the database; can search and pay for any policy |
 
 ## REST API
 
 | Method | URL | Who | Feature |
-|---|---|---|---|
+|---|---|---|
 | POST | /api/auth/login | public | FR-1 A Login |
 | GET | /api/customers/me | logged in | Profile (pre-fills registration) |
 | GET | /api/policies/my | customer | FR-1 B Dashboard |
@@ -101,7 +109,7 @@ Open http://localhost:5173
 
 **Every request:** React page → `axiosClient` adds `Authorization: Bearer <token>` → `JwtAuthFilter` checks the token and sets the logged-in user → `SecurityConfig` checks the role → Controller → Service (rules + calculations) → Repository (SQL via JPA) → PostgreSQL. The service converts entities to DTO records, which go back as JSON. Any exception is turned into a clean JSON error by `GlobalExceptionHandler`.
 
-**Login (FR-1 A):** `AuthService` → `AuthenticationManager` loads the user via `CustomUserDetailsService` and compares the password with the BCrypt hash → `JwtService` creates a token signed with `JWT_SECRET` → React stores it in `localStorage`.
+**Login (FR-1 A):** The database has no password column. Every user logs in with the same password, `COMMON_PASSWORD` from `.env`. `AuthService` checks it, then decides the role: the `ADMIN_EMAIL` from `.env` is the ADMIN, any email in the `customers` table is a CUSTOMER, anything else is refused (401). `JwtService` creates a token holding the email + role, signed with `JWT_SECRET`; React stores it in `localStorage`. On every request `JwtAuthFilter` reads the email and role back from the token.
 
 **Registration (FR-3):** the page loads `/customers/me` and `/policies/preview` (backend calculates maturity and total). On submit, `PolicyService.registerPolicy` validates (age, duplicate, dates), builds the policy and all installments, and saves them in one `@Transactional` call (cascade).
 

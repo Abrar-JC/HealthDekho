@@ -5,13 +5,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
-import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.config.Customizer;
-import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
@@ -32,9 +28,7 @@ import java.util.List;
 public class SecurityConfig {
 
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http,
-                                                   JwtService jwtService,
-                                                   CustomUserDetailsService userDetailsService) throws Exception {
+    public SecurityFilterChain securityFilterChain(HttpSecurity http, JwtService jwtService) throws Exception {
         http
                 .csrf(csrf -> csrf.disable())
                 .cors(Customizer.withDefaults())
@@ -44,34 +38,24 @@ public class SecurityConfig {
                         .requestMatchers("/api/auth/login").permitAll()
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+                        // Spring forwards errors (e.g. 403) to /error; it must be public or every error becomes 401
+                        .requestMatchers("/error").permitAll()
 
                         // Customer-only features (admin has no policies of their own)
                         .requestMatchers("/api/products/**", "/api/recommendations/**").hasRole("CUSTOMER")
                         .requestMatchers("/api/policies/my", "/api/policies/preview").hasRole("CUSTOMER")
                         .requestMatchers(HttpMethod.POST, "/api/policies").hasRole("CUSTOMER")
+                        .requestMatchers("/api/customers/me").hasRole("CUSTOMER")
 
-                        // Everything else (search, policy details, payments, profile): any logged-in user.
+                        // Everything else (search, policy details, payments): any logged-in user.
                         // The service layer checks that a customer only touches their OWN policies.
                         .anyRequest().authenticated())
                 // No/invalid token -> 401 instead of a login page redirect
                 .exceptionHandling(ex -> ex.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 // Our JWT filter runs before Spring's default username/password filter
-                .addFilterBefore(new JwtAuthFilter(jwtService, userDetailsService),
-                        UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(new JwtAuthFilter(jwtService), UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
-    }
-
-    /** BCrypt: one-way password hashing. The same format pgcrypto created in V3__add_login_and_indexes.sql. */
-    @Bean
-    public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder();
-    }
-
-    /** Used by AuthService to check email + password at login. */
-    @Bean
-    public AuthenticationManager authenticationManager(AuthenticationConfiguration configuration) throws Exception {
-        return configuration.getAuthenticationManager();
     }
 
     /** CORS: allows the React app (a different origin/port) to call this API from the browser. */
